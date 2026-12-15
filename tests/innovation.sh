@@ -7,7 +7,7 @@ fixture="$repo/tests/.innovation-$$"
 mkdir "$fixture"
 trap 'rm -rf -- "$fixture"' EXIT
 
-fixture_path="/opt/homebrew/bin:/usr/local/bin:/usr/bin:/bin:/usr/sbin:/sbin"
+fixture_path="${FIXTURE_PATH:-/opt/homebrew/bin:/usr/local/bin:/usr/bin:/bin:/usr/sbin:/sbin}"
 mkdir -p "$fixture/bin" "$fixture/home" \
   "$fixture/linux/jdk/bin" "$fixture/macos/jdk/Contents/Home/bin"
 printf 'fixture java\n' | tee "$fixture/linux/jdk/bin/java" "$fixture/macos/jdk/Contents/Home/bin/java" >/dev/null

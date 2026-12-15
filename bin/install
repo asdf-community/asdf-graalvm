@@ -104,9 +104,9 @@ download_innovation() {
       error("expected public stable release \($tag)")
     else .assets end
     | map(select(.name | test("\\Agraalvm-community-jdk-[0-9][0-9A-Za-z.+-]*_" + $platform + "_bin\\.tar\\.gz\\z"))) as $archives
-    | if ($archives | length) == 0 then error("no archive for \($platform)")
+    | (if ($archives | length) == 0 then error("no archive for \($platform)")
       elif ($archives | length) > 1 then error("multiple archives for \($platform)")
-      else $archives[0] end as $archive
+      else $archives[0] end) as $archive
     | map(select(.name == ($archive.name + ".sha256"))) as $checksums
     | if ($checksums | length) != 1 then error("expected one checksum asset for \($archive.name)")
       elif $archive.browser_download_url != ($base + "/" + $archive.name)
