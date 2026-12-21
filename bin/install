@@ -5,9 +5,6 @@ installer() {
   local version=$2
   local install_path=$3
 
-  local tmp_download_dir
-  tmp_download_dir=$(mktemp -d -t graalvm_XXXXXXX)
-
   if [ "version" != "${install_type}" ]; then
     echo "The asdf-graalvm plugin only supports installing official"
     echo "binary releases as built by the graal team."
@@ -21,21 +18,30 @@ installer() {
   (
     set -e
 
+    local tmp_download_dir
+    tmp_download_dir=$(mktemp -d -t graalvm_XXXXXXX) || fail "could not create download directory"
+    trap 'rm -rf -- "$tmp_download_dir"' EXIT
+
     local tar_file
-    tar_file=$(downloaded_file_path "$version" "$tmp_download_dir")
-    local tar_url
-    tar_url=$(download_url "$version")
-    download_tar "$tar_file" "$tar_url" || fail "could not download graalvm archive"
+    if [[ $version == graal-* ]]; then
+      tar_file="$tmp_download_dir/archive.tar.gz"
+      download_innovation "$version" "$tmp_download_dir"
+    else
+      tar_file=$(downloaded_file_path "$version" "$tmp_download_dir")
+      local tar_url
+      tar_url=$(download_url "$version")
+      download_tar "$tar_file" "$tar_url" || fail "could not download graalvm archive"
+    fi
     tar zxf "$tar_file" -C "$install_path" --strip-components="$(tar_strip_level)" || fail "failed to extract archive"
 
   ) || (
-    rm -rf "$install_path" "$tmp_download_dir"
+    rm -rf "$install_path"
     exit 1
   )
 }
 
 fail() {
-  echo "asdf-graalvm error:" "$*"
+  echo "asdf-graalvm error:" "$*" >&2
   exit 1
 }
 
@@ -46,6 +52,89 @@ tar_strip_level() {
     *) fail "$(uname -s) is not supported" ;;
   esac
 }
+
+is_new_jdk_format_version() {
+  local version=$1
+  # Matches versions like 21.0.1 or 24.0.1 or 21.0.3+7.1
+  # And does NOT match 22.0.0.2-java8
+  if echo "$version" | grep -q -E '^[0-9]+\.[0-9]+\.[0-9]+([+.][0-9a-zA-Z._-]+)*$' && ! echo "$version" | grep -q -E -- "-java[0-9]+$"; then
+    return 0 # true
+  else
+    return 1 # false
+  fi
+}
+
+get_os_arch_for_new_format() {
+  case "$(uname -s)" in
+    Linux)
+      case "$(uname -m)" in
+        x86_64) echo "linux-x64" ;;
+        aarch64) echo "linux-aarch64" ;;
+        *) fail "$(uname -m) ($(uname -p 2>/dev/null || echo 'N/A')) is not supported on linux for new GraalVM format" ;;
+      esac
+      ;;
+    Darwin)
+      case "$(uname -m)" in
+        x86_64) echo "macos-x64" ;;
+        arm64 | aarch64) echo "macos-aarch64" ;;
+        *) fail "$(uname -m) ($(uname -p 2>/dev/null || echo 'N/A')) is not supported on macOS for new GraalVM format" ;;
+      esac
+      ;;
+    *) fail "$(uname -s) is not supported" ;;
+  esac
+}
+
+download_innovation() {
+  local version=$1 download_dir=$2
+  local os_arch release name base url digest
+  local api_headers=()
+
+  [[ $version =~ ^graal-[0-9][0-9A-Za-z.+-]*$ ]] || fail "invalid GraalVM release tag: $version"
+  os_arch=$(get_os_arch_for_new_format) || exit 1
+  base="https://github.com/graalvm/graalvm-ce-builds/releases/download/$version"
+  if [ -n "${GITHUB_API_TOKEN:-}" ]; then
+    api_headers=(-H "Authorization: token $GITHUB_API_TOKEN")
+  fi
+  release=$(curl -q -fsS "${api_headers[@]}" \
+    "https://api.github.com/repos/graalvm/graalvm-ce-builds/releases/tags/$version") ||
+    fail "could not fetch release metadata for $version"
+
+  name=$(printf '%s\n' "$release" | jq -er --arg tag "$version" --arg platform "$os_arch" --arg base "$base" '
+    if .tag_name != $tag or .draft != false or .prerelease != false then
+      error("expected public stable release \($tag)")
+    else .assets end
+    | map(select(.name | test("\\Agraalvm-community-jdk-[0-9][0-9A-Za-z.+-]*_" + $platform + "_bin\\.tar\\.gz\\z"))) as $archives
+    | (if ($archives | length) == 0 then error("no archive for \($platform)")
+      elif ($archives | length) > 1 then error("multiple archives for \($platform)")
+      else $archives[0] end) as $archive
+    | map(select(.name == ($archive.name + ".sha256"))) as $checksums
+    | if ($checksums | length) != 1 then error("expected one checksum asset for \($archive.name)")
+      elif $archive.browser_download_url != ($base + "/" + $archive.name)
+        or $checksums[0].browser_download_url != ($base + "/" + $archive.name + ".sha256")
+        then error("unexpected download URL for \($archive.name)")
+      else $archive.name end
+  ') || fail "could not select release assets for $version ($os_arch)"
+
+  url="$base/$name"
+  curl -q -fsSL --proto '=https' --proto-redir '=https' -o "$download_dir/checksum" "$url.sha256" ||
+    fail "could not download SHA-256 checksum for $name"
+  # Accept a bare digest (with or without a newline) or a checksum line with a filename.
+  read -r digest _ <"$download_dir/checksum" || [ -n "$digest" ] || fail "missing SHA-256 digest for $name"
+  [[ $digest =~ ^[0-9A-Fa-f]{64}$ ]] || fail "invalid SHA-256 digest for $name"
+  curl -q -fsSL --proto '=https' --proto-redir '=https' -o "$download_dir/archive.tar.gz" "$url" ||
+    fail "could not download GraalVM archive $name"
+
+  verify_innovation_checksum "$download_dir" "$digest" || fail "SHA-256 verification failed for $name"
+}
+
+verify_innovation_checksum() (
+  cd -- "$1" || exit 1
+  case "$(uname -s)" in
+    Linux) printf '%s  archive.tar.gz\n' "$2" | sha256sum -c - ;;
+    Darwin) printf '%s  archive.tar.gz\n' "$2" | shasum -a 256 -c - ;;
+    *) exit 1 ;;
+  esac >/dev/null
+)
 
 get_variant() {
   local version="$1"
@@ -85,7 +174,29 @@ download_tar() {
 downloaded_file_path() {
   local version=$1
   local tmp_download_dir=$2
-  local pkg_name="graalvm-${version}.tar.gz"
+  local pkg_name
+
+  if is_new_jdk_format_version "$version"; then
+    local os_arch_new_format
+    os_arch_new_format=$(get_os_arch_for_new_format)
+    pkg_name="graalvm-community-jdk-${version}_${os_arch_new_format}_bin.tar.gz"
+  elif version_is_ce_build "$version"; then
+    local variant
+    variant=$(get_variant "$version")
+    local graalvm_version
+    graalvm_version=$(echo "$version" | cut -f1 -d-)
+    local java_version
+    java_version=$(echo "$version" | cut -f2 -d-)
+    pkg_name="graalvm-ce-${java_version}-${variant}-${graalvm_version}.tar.gz"
+  elif version_is_one "$version"; then
+    local variant
+    variant=$(get_variant "$version")
+    pkg_name="graalvm-ce-${version}-${variant}.tar.gz"
+  else # Oracle GraalVM (major version not 1)
+    local variant
+    variant=$(get_variant "$version")
+    pkg_name="graalvm-ce-${variant}-${version}.tar.gz"
+  fi
   echo "$tmp_download_dir/$pkg_name"
 }
 
@@ -104,16 +215,23 @@ version_is_ce_build() {
 download_url() {
   local version=$1
   local variant
-  variant=$(get_variant "$version")
-  if version_is_ce_build "$version"; then
+  local os_arch_new_format
+
+  if is_new_jdk_format_version "$version"; then
+    os_arch_new_format=$(get_os_arch_for_new_format)
+    echo "https://github.com/graalvm/graalvm-ce-builds/releases/download/jdk-${version}/graalvm-community-jdk-${version}_${os_arch_new_format}_bin.tar.gz"
+  elif version_is_ce_build "$version"; then # Old CE format e.g. 22.3.3-java11
+    variant=$(get_variant "$version") # Uses existing get_variant
     local graalvm_version
     graalvm_version=$(echo "$version" | cut -f1 -d-)
     local java_version
     java_version=$(echo "$version" | cut -f2 -d-)
     echo "https://github.com/graalvm/graalvm-ce-builds/releases/download/vm-${graalvm_version}/graalvm-ce-${java_version}-${variant}-${graalvm_version}.tar.gz"
-  elif version_is_one "$version"; then
+  elif version_is_one "$version"; then # Oracle GraalVM e.g. 19.2.1 (but major version 1)
+    variant=$(get_variant "$version")
     echo "https://github.com/oracle/graal/releases/download/vm-${version}/graalvm-ce-${version}-${variant}.tar.gz"
-  else
+  else # Oracle GraalVM e.g. 20.0.0 (major version not 1)
+    variant=$(get_variant "$version")
     echo "https://github.com/oracle/graal/releases/download/vm-${version}/graalvm-ce-${variant}-${version}.tar.gz"
   fi
 }
